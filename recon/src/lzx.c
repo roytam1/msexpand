@@ -13,6 +13,9 @@
 #define LZX_INPUT_MAX		65536
 #define LZX_MAX_SLOTS		290
 #define LZX_MAIN_SYMBOLS	(LZX_NUM_CHARS + LZX_MAX_SLOTS*8)
+#define LZX_FAST_BITS		12
+#define LZX_FAST_SIZE		(1u << LZX_FAST_BITS)
+#define LZX_FAST_MASK		(LZX_FAST_SIZE - 1u)
 
 // the block types
 #define LZX_BLOCK_VERBATIM		1
@@ -60,7 +63,7 @@ typedef struct LzxTree
 {
 	unsigned short	counts[17];
 	unsigned short	symbols[LZX_MAIN_SYMBOLS];
-	unsigned int	fast[1<<16];
+	unsigned int	fast[LZX_FAST_SIZE];
 } LzxTree;
 
 typedef struct LzxDecoder
@@ -240,9 +243,10 @@ static int lzxBuildTree( LzxTree *t, const unsigned char *lens, int n )
 	for( i=0; i<n; i++ ) {
 		if( lens[i] ) t->symbols[offset[lens[i]]++] = (unsigned short)i;
 	}
-	/* A 16-bit lookup table turns the bit-at-a-time decode into one
-	   table access per symbol.  The small pre/align trees stay on the
-	   simple decoder; the main and length trees get the table. */
+	/* Two tables reduce the bit-at-a-time decode to one lookup per
+	   symbol: a 12-bit prefix table catches the common short codes and
+	   the canonical tables handle longer codes.  The small pretree and
+	   aligned tree stay on the simple decoder. */
 	if( n>32 ) {
 		int nextcode[17];
 		int symidx = 0;
@@ -253,11 +257,13 @@ static int lzxBuildTree( LzxTree *t, const unsigned char *lens, int n )
 		for( len=1; len<=16; len++ ) {
 			int c = nextcode[len], k;
 			for( k=0; k<t->counts[len]; k++ ) {
-				unsigned int first = (unsigned int)c << (16-len);
-				unsigned int span = 1u << (16-len), j;
 				unsigned short sym = t->symbols[symidx++];
-				for( j=0; j<span; j++ )
-					t->fast[first+j] = ((unsigned int)len<<16) | sym;
+				if( len <= LZX_FAST_BITS ) {
+					unsigned int first = (unsigned int)c << (LZX_FAST_BITS-len);
+					unsigned int span = 1u << (LZX_FAST_BITS-len), j;
+					for( j=0; j<span; j++ )
+						t->fast[first+j] = ((unsigned int)len<<16) | sym;
+				}
 				c++;
 			}
 		}
@@ -288,12 +294,12 @@ static int lzxReadSymbol( LzxDecoder *d, LzxTree *t )
 }
 
 // The bit buffer always holds at least sixteen valid bits at its top, so
-// the whole code can be looked up at once and consumed in one refill.
+// the whole common code can be looked up at once and consumed in one refill.
 static int lzxReadSymbolFast( LzxDecoder *d, LzxTree *t )
 {
-	unsigned int e = t->fast[d->bitbuf >> 16];
+	unsigned int e = t->fast[(d->bitbuf >> (32-LZX_FAST_BITS)) & LZX_FAST_MASK];
 	int len = (int)(e >> 16);
-	if( !len ) return -1;
+	if( !len ) return lzxReadSymbol( d, t );
 	if( !lzx_fillbuf( d, len ) ) return -1;
 	return (int)(e & 0xffffu);
 }
@@ -519,6 +525,31 @@ static int lzxReadBlockHeader( LzxDecoder *d )
 }
 
 // Copy a match out of the window.
+static void lzxCopyForward( unsigned char *dest, const unsigned char *src,
+							unsigned int length )
+{
+	unsigned int dist = (unsigned int)(dest - src);
+	if( dist >= length ) {
+		memcpy( dest, src, (size_t)length );
+		return;
+	}
+	if( dist == 1 ) {
+		memset( dest, (int)src[0], (size_t)length );
+		return;
+	}
+	/* copy the first period, then double the pattern */
+	memcpy( dest, src, (size_t)dist );
+	{
+		unsigned int have = dist;
+		while( have < length ) {
+			unsigned int chunk = have;
+			if( chunk > length - have ) chunk = length - have;
+			memcpy( dest + have, dest, (size_t)chunk );
+			have += chunk;
+		}
+	}
+}
+
 static int lzxCopyMatch( LzxDecoder *d, unsigned int offset, unsigned int length )
 {
 	unsigned char* window = d->window;
@@ -545,8 +576,8 @@ static int lzxCopyMatch( LzxDecoder *d, unsigned int offset, unsigned int length
 		}
 		while( i-- > 0 ) *dest++ = *src++;
 	} else {
-		src = dest - offset;
-		while( i-- > 0 ) *dest++ = *src++;
+		if( offset == 0 ) return 0;
+		lzxCopyForward( dest, dest - offset, length );
 	}
 	d->windowPosn = posn + length;
 	return 1;
@@ -683,13 +714,10 @@ static int lzxDecodeFrame( LzxDecoder *d, unsigned long frameSize )
 			unsigned long n = thisRun;
 			unsigned long posn = d->windowPosn;
 			if( (posn+n) > d->windowSize ) return 0;
-			while( n>0 ) {
-				unsigned int byte;
-				if( !lzxGetRawByte( d, &byte ) ) return 0;
-				window[posn++] = (unsigned char)byte;
-				n--;
-			}
-			d->windowPosn = posn;
+			if( d->inPos + n > d->inLen ) return 0;
+			if( n ) memcpy( window + posn, d->inBuf + d->inPos, (size_t)n );
+			d->inPos += n;
+			d->windowPosn = posn + n;
 			break;
 		}
 

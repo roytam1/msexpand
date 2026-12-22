@@ -16,97 +16,35 @@ static int CabLzxFill(void *ctx, unsigned char *buf, unsigned long want)
 }
 
 /* ------------------------------------------------------------------ */
-/* A small raw-DEFLATE (inflate) implementation.                        */
-/* ------------------------------------------------------------------ */
+/*
+ * A small raw-DEFLATE (inflate) implementation.
+ */
+#define MSI_MAXBITS     16
+#define MSI_FASTBITS    10
+#define MSI_FASTSIZE    (1 << MSI_FASTBITS)
+#define MSI_FASTMASK    (MSI_FASTSIZE - 1)
+
 typedef struct tagHUFF
 {
-    int count[16];
-    int first[16];
-    int symbol[288];
+    int count[17];
+    int firstcode[17];
+    int firstindex[17];
+    unsigned short symbol[288];
+    unsigned short fast[MSI_FASTSIZE];  /* (len << 9) | symbol */
 } HUFF;
 
 typedef struct tagINFLATE
 {
-    const unsigned char *in;
-    int inLen;
-    int bitPos;
-    unsigned char *win;         /* 32 KiB sliding window */
-    int winPos;
+    const unsigned char *src;
+    unsigned long srclen;
+    unsigned long srcpos;
+    unsigned long bitbuf;
+    int bitcount;
     unsigned char *out;
-    int outCap;
-    int outLen;
+    unsigned long outCap;
+    unsigned long outLen;
+    int grow;                   /* 1 if out can be reallocated */
 } INFLATE;
-
-static int GetBit(INFLATE *z)
-{
-    int v;
-    if (z->bitPos >= z->inLen * 8)
-        return 0;
-    v = (z->in[z->bitPos >> 3] >> (z->bitPos & 7)) & 1;
-    ++z->bitPos;
-    return v;
-}
-
-static int GetBits(INFLATE *z, int n)
-{
-    int v = 0;
-    int i;
-    for (i = 0; i < n; ++i)
-        v |= GetBit(z) << i;
-    return v;
-}
-
-static void HuffBuild(HUFF *h, const unsigned char *lengths, int n)
-{
-    int i, len, code, index;
-
-    for (len = 0; len < 16; ++len)
-        h->count[len] = 0;
-    for (i = 0; i < n; ++i)
-        ++h->count[lengths[i]];
-    h->count[0] = 0;
-
-    code = 0;
-    for (len = 1; len < 16; ++len)
-    {
-        code = (code + h->count[len - 1]) << 1;
-        h->first[len] = code;
-    }
-
-    /* Symbols are stored grouped by increasing code length; the decoder
-       uses 'first' and 'count' to locate the right group.  Canonical code
-       VALUES must never be used as indices here: they can exceed n. */
-    index = 0;
-    for (len = 1; len < 16; ++len)
-    {
-        for (i = 0; i < n; ++i)
-        {
-            if (lengths[i] == len)
-                h->symbol[index++] = i;
-        }
-    }
-}
-
-static int HuffDecode(INFLATE *z, const HUFF *h)
-{
-    int code = 0;
-    int first = 0;
-    int index = 0;
-    int len, count;
-
-    for (len = 1; len < 16; ++len)
-    {
-        code |= GetBit(z);
-        count = h->count[len];
-        if (code - count < first)
-            return h->symbol[index + (code - first)];
-        index += count;
-        first += count;
-        first <<= 1;
-        code <<= 1;
-    }
-    return -1;
-}
 
 static const unsigned short g_LenBase[29] = {
     3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,
@@ -127,15 +65,210 @@ static const unsigned char g_CodeLenOrder[19] = {
     16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15
 };
 
-static void PutByte(INFLATE *z, unsigned char c)
+/* Top the bit buffer up with whole bytes while there is room for them. */
+static void InfRefill(INFLATE *z)
 {
-    if (z->outLen < z->outCap)
-        z->out[z->outLen++] = c;
-    z->win[z->winPos] = c;
-    z->winPos = (z->winPos + 1) & 32767;
+    while (z->bitcount <= 24 && z->srcpos < z->srclen)
+    {
+        z->bitbuf |= ((unsigned long)z->src[z->srcpos++]) << z->bitcount;
+        z->bitcount += 8;
+    }
 }
 
-static int InflateBlock(INFLATE *z, HUFF *litlen, HUFF *dist)
+static int GetBits(INFLATE *z, int n)
+{
+    unsigned long v;
+
+    if (n <= 0)
+        return 0;
+    while (z->bitcount < n)
+    {
+        if (z->srcpos >= z->srclen)
+            return -1;
+        z->bitbuf |= ((unsigned long)z->src[z->srcpos++]) << z->bitcount;
+        z->bitcount += 8;
+    }
+    v = z->bitbuf & ((1UL << n) - 1UL);
+    z->bitbuf >>= n;
+    z->bitcount -= n;
+    return (int)v;
+}
+
+static unsigned int InfReverseBits(unsigned int v, int n)
+{
+    unsigned int r = 0;
+    while (n-- > 0)
+    {
+        r = (r << 1) | (v & 1U);
+        v >>= 1;
+    }
+    return r;
+}
+
+static void HuffBuild(HUFF *h, const unsigned char *lengths, int n)
+{
+    int i, len, l, code, index;
+
+    for (len = 0; len <= MSI_MAXBITS; ++len)
+    {
+        h->count[len] = 0;
+        h->firstcode[len] = 0;
+        h->firstindex[len] = 0;
+    }
+    for (i = 0; i < n; ++i)
+    {
+        l = lengths[i];
+        if (l > MSI_MAXBITS)
+            l = MSI_MAXBITS;
+        ++h->count[l];
+    }
+    code = 0;
+    for (len = 1; len <= MSI_MAXBITS; ++len)
+    {
+        h->firstcode[len] = code;
+        code = (code + h->count[len]) << 1;
+    }
+    index = 0;
+    for (len = 1; len <= MSI_MAXBITS; ++len)
+    {
+        h->firstindex[len] = index;
+        for (i = 0; i < n; ++i)
+        {
+            l = lengths[i];
+            if (l > MSI_MAXBITS)
+                l = MSI_MAXBITS;
+            if (l == len)
+                h->symbol[index++] = (unsigned short)i;
+        }
+    }
+
+    memset(h->fast, 0, sizeof(h->fast));
+    for (len = 1; len <= MSI_FASTBITS; ++len)
+    {
+        int cnt = h->count[len];
+        int c = h->firstcode[len];
+        int idx = h->firstindex[len];
+        int k;
+        unsigned int span = 1U << (MSI_FASTBITS - len);
+        for (k = 0; k < cnt; ++k, ++c, ++idx)
+        {
+            unsigned int rev;
+            unsigned short entry;
+            unsigned int j;
+            if (c >= (1 << len))
+                continue;
+            rev = InfReverseBits((unsigned int)c, len);
+            entry = (unsigned short)((len << 9) | (int)h->symbol[idx]);
+            for (j = 0; j < span; ++j)
+                h->fast[rev + (j << len)] = entry;
+        }
+    }
+}
+
+static int HuffDecodeSlow(INFLATE *z, const HUFF *h)
+{
+    int code = 0, len = 0;
+    for (;;)
+    {
+        int b;
+        if (z->bitcount == 0)
+        {
+            if (z->srcpos >= z->srclen)
+                return -1;
+            z->bitbuf = (unsigned long)z->src[z->srcpos++];
+            z->bitcount = 8;
+        }
+        b = (int)(z->bitbuf & 1UL);
+        z->bitbuf >>= 1;
+        z->bitcount--;
+        code = (code << 1) | b;
+        len++;
+        if (len > MSI_MAXBITS)
+            return -1;
+        if (h->count[len])
+        {
+            int idx = code - h->firstcode[len];
+            if (idx >= 0 && idx < h->count[len])
+                return (int)h->symbol[h->firstindex[len] + idx];
+        }
+    }
+}
+
+static int HuffDecode(INFLATE *z, const HUFF *h)
+{
+    InfRefill(z);
+    if (z->bitcount >= MSI_FASTBITS)
+    {
+        unsigned int e = h->fast[(unsigned int)z->bitbuf & MSI_FASTMASK];
+        if (e)
+        {
+            int len = (int)(e >> 9);
+            z->bitbuf >>= len;
+            z->bitcount -= len;
+            return (int)(e & 0x1FF);
+        }
+    }
+    return HuffDecodeSlow(z, h);
+}
+
+static int InflateReserve(INFLATE *z, unsigned long extra)
+{
+    unsigned long need = z->outLen + extra;
+    unsigned long cap;
+    unsigned char *q;
+
+    if (need < z->outLen)
+        return 0;
+    if (need <= z->outCap)
+        return 1;
+    if (!z->grow)
+        return 0;
+    cap = z->outCap ? z->outCap : 4096;
+    while (cap < need)
+    {
+        if (cap > 0x3FFFFFFFUL)
+        {
+            cap = need;
+            break;
+        }
+        cap <<= 1;
+    }
+    q = (unsigned char *)realloc(z->out, (size_t)cap);
+    if (!q)
+        return 0;
+    z->out = q;
+    z->outCap = cap;
+    return 1;
+}
+
+static void InfCopyOverlap(unsigned char *dest, const unsigned char *src,
+                           unsigned int dist, unsigned int len)
+{
+    if (dist >= len)
+    {
+        memcpy(dest, src, (size_t)len);
+        return;
+    }
+    if (dist == 1)
+    {
+        memset(dest, (int)src[0], (size_t)len);
+        return;
+    }
+    memcpy(dest, src, (size_t)dist);
+    {
+        unsigned int have = dist;
+        while (have < len)
+        {
+            unsigned int chunk = have;
+            if (chunk > len - have)
+                chunk = len - have;
+            memcpy(dest + have, dest, (size_t)chunk);
+            have += chunk;
+        }
+    }
+}
+
+static int InflateBlock(INFLATE *z, const HUFF *litlen, const HUFF *dist)
 {
     for (;;)
     {
@@ -144,7 +277,9 @@ static int InflateBlock(INFLATE *z, HUFF *litlen, HUFF *dist)
             return -1;
         if (sym < 256)
         {
-            PutByte(z, (unsigned char)sym);
+            if (!InflateReserve(z, 1))
+                return -1;
+            z->out[z->outLen++] = (unsigned char)sym;
         }
         else if (sym == 256)
         {
@@ -154,47 +289,71 @@ static int InflateBlock(INFLATE *z, HUFF *litlen, HUFF *dist)
         {
             int li = sym - 257;
             int di;
+            int extra;
             int length, distance;
-            int i;
             if (li < 0 || li >= 29)
                 return -1;
-            length = g_LenBase[li] + GetBits(z, g_LenExtra[li]);
+            length = g_LenBase[li];
+            extra = GetBits(z, g_LenExtra[li]);
+            if (extra < 0)
+                return -1;
+            length += extra;
             di = HuffDecode(z, dist);
             if (di < 0 || di >= 30)
                 return -1;
-            distance = g_DistBase[di] + GetBits(z, g_DistExtra[di]);
-            for (i = 0; i < length; ++i)
+            distance = g_DistBase[di];
+            extra = GetBits(z, g_DistExtra[di]);
+            if (extra < 0)
+                return -1;
+            distance += extra;
+            if (distance <= 0 || (unsigned long)distance > z->outLen)
+                return -1;
+            if (!InflateReserve(z, (unsigned long)length))
+                return -1;
             {
-                unsigned char c = z->win[(z->winPos - distance) & 32767];
-                PutByte(z, c);
+                unsigned char *dest = z->out + z->outLen;
+                const unsigned char *src = dest - distance;
+                InfCopyOverlap(dest, src, (unsigned int)distance,
+                               (unsigned int)length);
             }
+            z->outLen += (unsigned long)length;
         }
     }
 }
 
 static int InflateDynamic(INFLATE *z)
 {
-    HUFF litlen, dist;
+    HUFF litlen, dist, cltree;
     unsigned char lengths[288 + 32];
     unsigned char clLengths[19];
     int nlen, ndist, ncode;
     int i, n;
     int result;
 
-    nlen  = GetBits(z, 5) + 257;
-    ndist = GetBits(z, 5) + 1;
-    ncode = GetBits(z, 4) + 4;
+    nlen  = GetBits(z, 5);
+    ndist = GetBits(z, 5);
+    ncode = GetBits(z, 4);
+    if (nlen < 0 || ndist < 0 || ncode < 0)
+        return -1;
+    nlen  += 257;
+    ndist += 1;
+    ncode += 4;
     if (nlen > 288 || ndist > 32)
         return -1;
     for (i = 0; i < 19; ++i)
         clLengths[i] = 0;
     for (i = 0; i < ncode; ++i)
-        clLengths[g_CodeLenOrder[i]] = (unsigned char)GetBits(z, 3);
-    HuffBuild(&litlen, clLengths, 19);   /* code-length tree (reuse struct) */
+    {
+        int v = GetBits(z, 3);
+        if (v < 0)
+            return -1;
+        clLengths[g_CodeLenOrder[i]] = (unsigned char)v;
+    }
+    HuffBuild(&cltree, clLengths, 19);
 
     for (i = 0; i < nlen + ndist;)
     {
-        int sym = HuffDecode(z, &litlen);
+        int sym = HuffDecode(z, &cltree);
         int repeat;
         unsigned char value;
         if (sym < 0)
@@ -209,17 +368,26 @@ static int InflateDynamic(INFLATE *z)
             if (i == 0)
                 return -1;
             value = lengths[i - 1];
-            repeat = 3 + GetBits(z, 2);
+            repeat = GetBits(z, 2);
+            if (repeat < 0)
+                return -1;
+            repeat += 3;
         }
         else if (sym == 17)
         {
             value = 0;
-            repeat = 3 + GetBits(z, 3);
+            repeat = GetBits(z, 3);
+            if (repeat < 0)
+                return -1;
+            repeat += 3;
         }
         else
         {
             value = 0;
-            repeat = 11 + GetBits(z, 7);
+            repeat = GetBits(z, 7);
+            if (repeat < 0)
+                return -1;
+            repeat += 11;
         }
         if (i + repeat > nlen + ndist)
             return -1;
@@ -235,56 +403,76 @@ static int InflateDynamic(INFLATE *z)
 
 static int InflateFixed(INFLATE *z)
 {
-    HUFF litlen, dist;
+    static HUFF fixedLit, fixedDist;
+    static int ready = 0;
     unsigned char lengths[288];
     unsigned char dlengths[32];
     int i;
 
-    for (i = 0; i < 144; ++i) lengths[i] = 8;
-    for (; i < 256; ++i) lengths[i] = 9;
-    for (; i < 280; ++i) lengths[i] = 7;
-    for (; i < 288; ++i) lengths[i] = 8;
-    for (i = 0; i < 32; ++i) dlengths[i] = 5;
-    HuffBuild(&litlen, lengths, 288);
-    HuffBuild(&dist, dlengths, 32);
-    return InflateBlock(z, &litlen, &dist);
+    if (!ready)
+    {
+        for (i = 0; i < 144; ++i) lengths[i] = 8;
+        for (; i < 256; ++i) lengths[i] = 9;
+        for (; i < 280; ++i) lengths[i] = 7;
+        for (; i < 288; ++i) lengths[i] = 8;
+        for (i = 0; i < 32; ++i) dlengths[i] = 5;
+        HuffBuild(&fixedLit, lengths, 288);
+        HuffBuild(&fixedDist, dlengths, 32);
+        ready = 1;
+    }
+    return InflateBlock(z, &fixedLit, &fixedDist);
 }
 
 static int InflateStored(INFLATE *z)
 {
-    int len, nlen;
-    int i;
+    int drop, len, nlen;
 
-    z->bitPos = (z->bitPos + 7) & ~7;   /* byte align */
-    if (z->bitPos / 8 + 4 > z->inLen)
-        return -1;
-    len = z->in[z->bitPos / 8] | (z->in[z->bitPos / 8 + 1] << 8);
-    nlen = z->in[z->bitPos / 8 + 2] | (z->in[z->bitPos / 8 + 3] << 8);
-    if ((len ^ 0xFFFF) != nlen)
-        return -1;
-    z->bitPos += 32;
-    for (i = 0; i < len; ++i)
+    drop = z->bitcount & 7;
+    if (drop)
     {
-        if (z->bitPos / 8 >= z->inLen)
+        z->bitbuf >>= drop;
+        z->bitcount -= drop;
+    }
+    len = GetBits(z, 16);
+    nlen = GetBits(z, 16);
+    if (len < 0 || nlen < 0 || ((len ^ 0xFFFF) & 0xFFFF) != nlen)
+        return -1;
+    if (!InflateReserve(z, (unsigned long)len))
+        return -1;
+    while (len > 0 && z->bitcount >= 8)
+    {
+        z->out[z->outLen++] = (unsigned char)(z->bitbuf & 0xFFUL);
+        z->bitbuf >>= 8;
+        z->bitcount -= 8;
+        --len;
+    }
+    if (len > 0)
+    {
+        if (z->srcpos + (unsigned long)len > z->srclen)
             return -1;
-        PutByte(z, z->in[z->bitPos / 8]);
-        z->bitPos += 8;
+        memcpy(z->out + z->outLen, z->src + z->srcpos, (size_t)len);
+        z->outLen += (unsigned long)len;
+        z->srcpos += (unsigned long)len;
     }
     return 0;
 }
 
-/* Decode one MSZIP CFDATA block.  The 32K window persists across blocks. */
+/* Decode one MSZIP CFDATA block.  The 32K history persists across blocks. */
 static int InflateMszipBlock(const unsigned char *payload, int payloadLen,
                              INFLATE *z)
 {
-    z->in = payload;
-    z->inLen = payloadLen;
-    z->bitPos = 0;
+    z->src = payload;
+    z->srclen = (unsigned long)payloadLen;
+    z->srcpos = 0;
+    z->bitbuf = 0;
+    z->bitcount = 0;
     for (;;)
     {
-        int final = GetBit(z);
+        int final = GetBits(z, 1);
         int type = GetBits(z, 2);
         int r;
+        if (final < 0 || type < 0)
+            return -1;
         if (type == 0) r = InflateStored(z);
         else if (type == 1) r = InflateFixed(z);
         else if (type == 2) r = InflateDynamic(z);
@@ -295,6 +483,56 @@ static int InflateMszipBlock(const unsigned char *payload, int payloadLen,
             break;
     }
     return 0;
+}
+
+/* Decode the KWAJ method 4 (MS-ZIP) block stream. */
+int CabInflateKwaJ(const unsigned char *src, unsigned long srcLen,
+                   unsigned long wantSize, int haveSize,
+                   unsigned char **outData, unsigned long *outLen)
+{
+    INFLATE z;
+    unsigned char *buf;
+    unsigned long cap, pos = 0;
+
+    *outData = NULL;
+    *outLen = 0;
+    cap = haveSize ? wantSize : 65536UL;
+    if (cap == 0)
+        cap = 1;
+    buf = (unsigned char *)malloc((size_t)cap);
+    if (!buf)
+        return 0;
+    memset(&z, 0, sizeof(z));
+    z.out = buf;
+    z.outCap = cap;
+    z.grow = haveSize ? 0 : 1;
+    while (pos + 4 <= srcLen)
+    {
+        unsigned int clen = (unsigned int)src[pos] |
+                            ((unsigned int)src[pos + 1] << 8);
+        if (clen == 0)
+            break;
+        if (clen < 2 || src[pos + 2] != 'C' || src[pos + 3] != 'K' ||
+            pos + 2 + (unsigned long)clen > srcLen)
+        {
+            free(z.out);
+            return 0;
+        }
+        if (InflateMszipBlock(src + pos + 4, (int)(clen - 2), &z) != 0)
+        {
+            free(z.out);
+            return 0;
+        }
+        pos += 2 + clen;
+    }
+    if (haveSize && z.outLen != wantSize)
+    {
+        free(z.out);
+        return 0;
+    }
+    *outData = z.out;
+    *outLen = z.outLen;
+    return 1;
 }
 
 /* CAB LZX blocks begin with a 1-bit E8 flag; strip it (MSB-first bits). */
@@ -555,7 +793,6 @@ static int CabDecompressFolder(CAB *cab, int folderIndex,
     int count;
     int i;
     INFLATE z;
-    unsigned char *window;
 
     *outData = NULL;
     *outSize = 0;
@@ -569,27 +806,19 @@ static int CabDecompressFolder(CAB *cab, int folderIndex,
             size += cab->files[i].cbFile;
     }
     buf = (unsigned char *)malloc((size_t)(size ? size : 1));
-    window = (unsigned char *)malloc(32768);
-    if (!buf || !window)
-    {
-        free(buf);
-        free(window);
+    if (!buf)
         return 0;
-    }
-    memset(window, 0x20, 32768);
     memset(&z, 0, sizeof(z));
-    z.win = window;
-    z.winPos = 0;
     z.out = buf;
-    z.outCap = (int)size;
+    z.outCap = size;
 
     coff = folder->coffCabStart;
     count = 0;
 
     /* FDI feeds the LZX decoder one CFDATA payload at a time and resets its
      * bit buffer for each one; only the Huffman trees, repeated offsets and
-     * window contents carry over.  Concatenating the payloads and decoding
-     * them as one stream desyncs on large folders. */
+     * the decompressed prefix carry over.  Concatenating the payloads and
+     * decoding them as one stream desyncs on large folders. */
     if ((folder->typeCompress & 0x000F) == 3)
     {
         unsigned long total = 0;
@@ -616,14 +845,12 @@ static int CabDecompressFolder(CAB *cab, int folderIndex,
         if (!total || total != size)
         {
             free(buf);
-            free(window);
             return -1;
         }
         ld = LzxCreate(windowBits, size, CabLzxFill, NULL);
         if (!ld)
         {
             free(buf);
-            free(window);
             return -1;
         }
         c = coff;
@@ -641,7 +868,6 @@ static int CabDecompressFolder(CAB *cab, int folderIndex,
             {
                 LzxDestroy(ld);
                 free(buf);
-                free(window);
                 return -1;
             }
             outpos += cbUncomp;
@@ -652,10 +878,8 @@ static int CabDecompressFolder(CAB *cab, int folderIndex,
         if (outpos != size)
         {
             free(buf);
-            free(window);
             return -1;
         }
-        free(window);
         z.outLen = size;
         *outData = buf;
         *outSize = size;
@@ -672,7 +896,7 @@ static int CabDecompressFolder(CAB *cab, int folderIndex,
 
         if ((folder->typeCompress & 0x000F) == 0)
         {
-            int n = (int)cbData;
+            unsigned long n = cbData;
             if (z.outLen + n > z.outCap)
                 n = z.outCap - z.outLen;
             if (n > 0)
@@ -689,7 +913,6 @@ static int CabDecompressFolder(CAB *cab, int folderIndex,
         else
         {
             free(buf);
-            free(window);
             return -1;          /* unsupported compression type */
         }
 
@@ -698,7 +921,6 @@ static int CabDecompressFolder(CAB *cab, int folderIndex,
         if (count >= 100000)
             break;
     }
-    free(window);
     *outData = buf;
     *outSize = (unsigned long)z.outLen;
     return 1;

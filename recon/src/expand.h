@@ -138,6 +138,9 @@ void FreeGlobalBuffers(LZCTL *c);
 int  Expand(LZCTL *c);
 
 /* cab.c */
+int  CabInflateKwaJ(const unsigned char *src, unsigned long srcLen,
+                   unsigned long wantSize, int haveSize,
+                   unsigned char **outData, unsigned long *outLen);
 int  CabIsCabinet(const char *path);
 int  CabIsPsf(const char *path);
 int  CabList(const char *path);

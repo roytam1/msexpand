@@ -26,8 +26,9 @@ needed; the CAB reader is compiled into the EXE.
 |------|--------------|
 | `src/expand.c` | `main`, `ParseArguments`, `CheckArguments`, `GetNextFileArg`, `ProcessNotification`, path helpers |
 | `src/messages.c` | The RT_STRING message table (hardcoded English text) and `DisplayErrorMessage`/`PrintMsg` |
-| `src/lz.c` | `InitGlobalBuffers`, `GetHdr`, `IsCompressed`, `Expand`/`ExpandOrCopyFile`, `LZDecode` (SZDD token stream) |
-| `src/cab.c` | FDI/CAB path: `CabIsCabinet`, cabinet header/folder/file parsing, MSZIP and LZX folder decompression, selected-file extraction |
+| `src/lz.c` | `InitGlobalBuffers`, `GetHdr`, `IsCompressed`, `Expand`/`ExpandOrCopyFile`; SZDD A/B, QBasic SZDD and KWAJ methods 0-4 (see `../FORMAT.md`) |
+| `src/cab.c` | FDI/CAB path: `CabIsCabinet`, cabinet header/folder/file parsing, MSZIP and LZX folder decompression, selected-file extraction. MSZIP uses a bit-buffer refill, 10-bit Huffman prefix table and direct output history |
+| `src/lzx.c` | CAB LZX decoder (verbatim/aligned/uncompressed blocks, 12-bit Huffman prefix table with canonical fallback, fast match copy) |
 | `src/sfx.c` | Windows Update SFX detection, embedded-CAB carving and manifest-driven patch application |
 | `src/cixapply.c` | CIX manifest application: RAW targets and PA30 deltas with basis chains |
 | `src/dpx.c` | `DpxExpandFile`, `EnumerateFilesToExtract`, `AddFilesToExtract`, `ProcessDpxNotification` semantics |
@@ -42,6 +43,7 @@ needed; the CAB reader is compiled into the EXE.
 | `src/mslzx.c` | LZXD decoder used by PA19 sections (see `../FORMAT.md`) |
 | `src/pefix.c` | PA19 PE seed transform (relocations, imports, exports, resources) |
 | `test_delta.c` / `test_arm32hint.c` | PA30 delta harness and ARM32 hint-mask unit check |
+| `test_legacy.bat` / `testdata/legacy` | Checks SZDD A/B, QBasic SZDD and KWAJ methods 0-4 fixtures |
 | `test_lzms.c` / `test_lzms.bat` | Generates vectors with the OS compressor and runs the LZMS tests |
 | `test_xpress.c` / `test_xpress.bat` | Runs the 40 go-ntfs XPRESS vectors |
 | `test_sfx.bat` | Unpacks the IE6 SP1 hotfix SFX natively and compares all patched binaries with the SFX-run outputs |
@@ -54,10 +56,12 @@ needed; the CAB reader is compiled into the EXE.
 * Full `-R`, `-I`, `-?`, `-D`, `-F:` option handling plus the hidden
   `-K:` / `-E:` switches, with the original argument-count / target-directory
   rules and exit codes.
-* Classic `SZDD` LZ expansion (14-byte header including the `88 F0 27 33`
-  magic, 8-tokens-per-control-byte stream, 4096-byte ring dictionary) and
-  raw file copying, including the expansion-name restoration and the
-  `bytes expanded to ... % increase` summaries.
+* Classic `SZDD` A LZ expansion (14-byte header including the `88 F0 27 33`
+  magic, 8-tokens-per-control-byte stream, 4096-byte ring dictionary), plus
+  the legacy SZDD B, QBasic SZDD and KWAJ method 0-4 formats from
+  `COMPRESS.EXE`, and raw file copying, including the expansion-name
+  restoration and the `bytes expanded to ... % increase` summaries.
+  `test_legacy.bat` covers each format.
 * Cabinet expansion: CFHEADER/CFFOLDER/CFFILE/CFDATA parsing, uncompressed,
   **MSZIP** (raw DEFLATE: stored, fixed and dynamic Huffman) and **LZX**
   folders, `-D` listing, `-F:` selective extraction, multi-file cabinets,

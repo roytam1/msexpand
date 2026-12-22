@@ -658,3 +658,69 @@ with this shape:
 be PA30 outputs, so targets form chains and must be resolved in dependency
 order. `expand_recon.exe` extracts the nested CAB into a directory named
 after it and resolves the CIX targets there.
+
+---
+
+# MS COMPRESS legacy formats (.??_)
+
+The older `COMPRESS.EXE` / `EXPAND.EXE` utilities (DOS and Windows 9x)
+produce several formats in addition to the 14-byte `SZDD` A container that
+the modern `expand.exe` understands. `recon/src/lz.c` decodes all of them.
+All multi-byte fields are little-endian, and the 4 KiB LZSS ring window is
+initialised with spaces (`0x20`).
+
+## SZDD A and B
+
+```
+ offset  field
+ 0       "SZDD" 88 F0 27 33
+ 8       version 'A' or 'B'
+ 9       replaced filename character
+ 10      originalSize (u32)
+ 14      LZSS token stream
+```
+
+`A` starts the 4096-byte ring write position at `4096 - 16`; `B` starts it at
+`4096 - 18`. One control byte holds eight flags, least significant bit
+first. A set flag is a literal byte; a clear flag is a two-byte match whose
+first byte supplies the low eight bits of the 12-bit ring position and whose
+upper nibble is the high four bits; the low nibble is the length minus 3.
+
+## QBasic SZDD
+
+```
+ offset  field
+ 0       "SZ " 88 F0 27 33 D1
+ 8       originalSize (u32)
+ 12      LZSS token stream (window start 4096 - 18)
+```
+
+The original character is not stored, so `-R` strips the trailing `_` or `$`
+and completes common two-letter extensions (`tx` to `txt`, `ex` to `exe`).
+
+## KWAJ
+
+```
+ offset  field
+ 0       "KWAJ" 88 F0 27 D1
+ 8       method (u16)
+ 10      dataOffset (u16)
+ 12      flags (u16)
+ [14]    originalSize (u32) when flags bit 0 is set
+ dataOffset: compressed payload
+```
+
+| Method | Compression |
+|--------|-------------|
+| 0 | stored |
+| 1 | stored, each byte XOR `0xFF` |
+| 2 | LZSS token stream (window start `4096 - 18`) |
+| 3 | LZSS plus five MSB-first canonical Huffman trees (lengths 16/16/32/64/256 symbols; fixed or delta-coded headers; 4-bit tree types) |
+| 4 | MS-ZIP: 32 KiB raw-DEFLATE blocks sharing one history window, each block prefixed by `u16 length` + `"CK"` |
+
+KWAJ method 3 is bit-oriented MSB-first, unlike the other methods' LZSS
+control bytes. KWAJ method 4 is a sequence of independent raw-DEFLATE blocks
+whose LZ77 history continues across block boundaries.
+
+`recon/test_legacy.bat` validates SZDD A/B, QBasic SZDD and KWAJ methods 0-4
+against small generated fixtures in `recon/testdata/legacy/`.

@@ -2727,3 +2727,32 @@ Phase D is the genuine open-ended piece.
       the CLI and native branches use this hint.  NDP481 x64 reaches
       2732/2732 and NDP481 ARM64 remains 2124/2124.  All other baselines and
       the unit tests pass.
+
+      **Sibling unpack improvements and legacy compress formats (part 107).**
+      Reviewed `../cabarc` and `../mscompress-expand`.  Ported their decoder
+      changes into `src/lzx.c`, `src/cab.c` and `src/lz.c`:
+
+      - CAB LZX uses a 12-bit Huffman prefix table with canonical fallback,
+        memcpy/memset match expansion and direct memcpy for uncompressed
+        blocks.
+      - MSZIP uses a byte-refilling bit buffer, a 10-bit Huffman prefix table
+        with canonical fallback, and the decoded folder buffer as the history
+        window.  KWAJ method 4 reuses the same inflater.
+      - `lz.c` now decodes SZDD A/B, QBasic SZDD and KWAJ methods 0-4
+        (stored, XOR, LZSS start 4096-18, Huffman with an 11-bit prefix
+        table, and shared-window MS-ZIP).  QBasic and KWAJ files without a
+        stored replacement character use the legacy extension completion
+        table for `-R`.
+
+      A self-contained fixture set in `testdata/legacy/` plus
+      `test_legacy.bat` covers all six legacy variants.  The five sibling
+      samples (`LI-szdd`, `LI-kwaj2/3/4`, `APPS.IN_`) also decode to the same
+      bytes as `../mscompress-expand/build/EXPAND.EXE`.  On a 9.2 MB test
+      payload the end-to-end native extraction median improved from 44.4 ms
+      to 27.0 ms for LZX and from 73.7 ms to 27.4 ms for MSZIP, with
+      identical output.  All regression baselines stay exact: KB5021653
+      1811/1811, KB5020447 3485/3485, KB5028864 544/544, NDP481 ARM64
+      2124/2124, NDP481 x64 2732/2732, KB4539601 3279/3279, KB4536952 90/90,
+      KB5022513 161/161, KB5022508 141/141, KB5012142 220/220, KB5020868
+      158/158, KB5064399 480/480, SSU 228/228, KB5131083 209/209 and
+      KB2959977 513/513.  Existing unit tests and `test_legacy.bat` pass.
