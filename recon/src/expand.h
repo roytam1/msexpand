@@ -53,7 +53,7 @@
 #define MSG_DPX_INCOMPLETE     35
 #define MSG_DPX_EXPANDING      36
 #define MSG_DPX_COMPLETE       37
-#define MSG_ADDING_QUEUE       38
+#define MSG_EXPANDING_FILE     38
 #define MSG_PROGRESS           39
 #define MSG_ERROR_DESC         40
 #define MSG_SFX_VERIFY_FAIL    41
@@ -114,6 +114,8 @@ int  PrintMsg(int id, ...);
 int  PrintMsgV(int id, va_list ap);
 void DisplayErrorMessage(int code);
 void ProgressStage(const char *stage, int total);
+void ProgressBegin(const char *name);
+void ProgressEnd(const char *status);
 void ProgressItem(const char *stage, int done, int total,
                   const char *name, const char *status);
 void ProgressSummary(const char *stage, int ok, int total);

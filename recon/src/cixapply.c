@@ -87,6 +87,18 @@ static CIXFILE *FindById(CIX *cix, int id)
     return NULL;
 }
 
+static int FindIndexById(const CIX *cix, int id)
+{
+    const CIXFILE *f;
+    int i = 0;
+    for (f = cix->files; f; f = f->next, ++i)
+    {
+        if (f->id == id)
+            return i;
+    }
+    return -1;
+}
+
 static int IsDelta(const CIXFILE *f, const char *type)
 {
     return f->hasSource && _stricmp(f->sourceType, type) == 0;
@@ -100,13 +112,11 @@ int CixApplyCab(const char *cabPath, const char *outDir)
     char sourcePath[4096];
     char patchPath[4096];
     unsigned char *text = NULL;
-    unsigned char *patch = NULL;
-    unsigned char *basis = NULL;
-    unsigned char *result = NULL;
-    unsigned long textLen, patchLen, basisLen, resultLen;
+    unsigned long textLen;
     XMLNODE *xml;
     CIX cix;
     unsigned char *done;
+    unsigned char *failed;
     CIXFILE *f2;
     CIXFILE *done2;
     int pass;
@@ -170,8 +180,11 @@ int CixApplyCab(const char *cabPath, const char *outDir)
     }
 
     done = (unsigned char *)calloc((size_t)cix.count, 1);
-    if (!done)
+    failed = (unsigned char *)calloc((size_t)cix.count, 1);
+    if (!done || !failed)
     {
+        free(done);
+        free(failed);
         CixFree(&cix);
         return 0;
     }
@@ -183,31 +196,54 @@ int CixApplyCab(const char *cabPath, const char *outDir)
         CIXFILE *f;
         for (i = 0, f = cix.files; f; f = f->next, ++i)
         {
+            CIXFILE *bf;
+            unsigned char *basis = NULL;
+            unsigned char *patch = NULL;
+            unsigned char *result = NULL;
+            unsigned long basisLen = 0;
+            unsigned long patchLen = 0;
+            unsigned long resultLen = 0;
+            int kind;
+            int ready = 1;
             int rc;
             double t0 = 0;
-            if (getenv("PA30_TIMING"))
-                t0 = (double)clock() / CLOCKS_PER_SEC;
-            if (done[i])
+
+            if (done[i] || failed[i])
+                continue;
+
+            /* Wait until the basis target has been produced by an earlier
+             * pass (or earlier in this pass). */
+            if (f->basisId)
+            {
+                bf = FindById(&cix, f->basisId);
+                if (bf)
+                {
+                    int bi = FindIndexById(&cix, f->basisId);
+                    if (bi < 0 || !done[bi])
+                        ready = 0;
+                }
+                else if (!IsDelta(f, "PA30"))
+                    ready = 0;
+            }
+            if (!ready)
                 continue;
 
             JoinPath(target, sizeof(target), outDir, f->name);
             if (getenv("PA30_DEBUG")) fprintf(stderr, "CIX target: %s\n", f->name);
             EnsureParentDir(target);
 
+            /* Read the inputs before printing the item name.  A read that
+             * fails can then be retried on the next pass without emitting a
+             * duplicate line. */
             if (IsDelta(f, "RAW"))
             {
                 JoinPath(sourcePath, sizeof(sourcePath), outDir, f->sourceName);
                 if (ReadWhole(sourcePath, &basis, &basisLen) != 0)
                     continue;
-                rc = WriteWhole(target, basis, basisLen);
-                free(basis);
-                basis = NULL;
-                if (rc != 0)
-                    continue;
+                kind = 0;
             }
             else if (IsDelta(f, "PA30"))
             {
-                CIXFILE *bf;
                 JoinPath(patchPath, sizeof(patchPath), outDir, f->sourceName);
                 if (ReadWhole(patchPath, &patch, &patchLen) != 0)
                     continue;
@@ -219,7 +255,6 @@ int CixApplyCab(const char *cabPath, const char *outDir)
                     if (ReadWhole(basisPath, &basis, &basisLen) != 0)
                     {
                         free(patch);
-                        patch = NULL;
                         continue;
                     }
                 }
@@ -227,7 +262,43 @@ int CixApplyCab(const char *cabPath, const char *outDir)
                 {
                     basis = (unsigned char *)malloc(1);
                     basisLen = 0;
+                    if (!basis)
+                    {
+                        free(patch);
+                        continue;
+                    }
                 }
+                kind = 1;
+            }
+            else if (f->basisId)
+            {
+                bf = FindById(&cix, f->basisId);
+                if (!bf)
+                    continue;
+                {
+                    char from[4096];
+                    JoinPath(from, sizeof(from), outDir, bf->name);
+                    if (ReadWhole(from, &basis, &basisLen) != 0)
+                        continue;
+                }
+                kind = 0;
+            }
+            else
+            {
+                char from[4096];
+                JoinPath(from, sizeof(from), outDir,
+                         f->hasSource ? f->sourceName : f->name);
+                if (ReadWhole(from, &basis, &basisLen) != 0)
+                    continue;
+                kind = 0;
+            }
+
+            ProgressBegin(f->name);
+            if (getenv("PA30_TIMING"))
+                t0 = (double)clock() / CLOCKS_PER_SEC;
+
+            if (kind == 1)
+            {
                 if (getenv("PA30_DEBUG"))
                     fprintf(stderr,
                         "CIX APPLY pass=%d idx=%u target=%s basisId=%ld len=%lu first=%02X%02X%02X%02X\n",
@@ -240,39 +311,30 @@ int CixApplyCab(const char *cabPath, const char *outDir)
                 patch = NULL;
                 basis = NULL;
                 if (rc != 0 || !result)
-                    continue;
-                rc = WriteWhole(target, result, resultLen);
-                free(result);
-                result = NULL;
-                if (rc != 0)
-                    continue;
-            }
-            else if (f->basisId)
-            {
-                CIXFILE *bf = FindById(&cix, f->basisId);
-                char from[4096];
-                if (!bf) continue;
-                JoinPath(from, sizeof(from), outDir, bf->name);
-                if (ReadWhole(from, &basis, &basisLen) != 0)
-                    continue;
-                rc = WriteWhole(target, basis, basisLen);
-                free(basis);
-                basis = NULL;
-                if (rc != 0)
-                    continue;
+                {
+                    rc = -1;
+                    free(result);
+                    result = NULL;
+                }
+                else
+                {
+                    rc = WriteWhole(target, result, resultLen);
+                    free(result);
+                    result = NULL;
+                }
             }
             else
             {
-                char from[4096];
-                JoinPath(from, sizeof(from), outDir,
-                         f->hasSource ? f->sourceName : f->name);
-                if (ReadWhole(from, &basis, &basisLen) != 0)
-                    continue;
                 rc = WriteWhole(target, basis, basisLen);
                 free(basis);
                 basis = NULL;
-                if (rc != 0)
-                    continue;
+            }
+
+            if (rc != 0)
+            {
+                failed[i] = 1;
+                ProgressEnd("Failed");
+                continue;
             }
             done[i] = 1;
             if (getenv("PA30_TIMING"))
@@ -281,7 +343,7 @@ int CixApplyCab(const char *cabPath, const char *outDir)
                 if (i < 40 || dt >= 0.5)
                     fprintf(stderr, "TIMING %u %s %.3f\n", i, f->name, dt);
             }
-            ProgressItem("Patching", i + 1, cix.count, f->name, "OK");
+            ProgressEnd("OK");
             ++progress;
             ++produced;
         }
@@ -289,10 +351,13 @@ int CixApplyCab(const char *cabPath, const char *outDir)
             break;
     }
     /* Report each unresolved target once, after every pass had a chance to
-     * resolve its basis chain, instead of once per retry. */
+     * resolve its basis chain. */
     for (i = 0, done2 = cix.files; done2; done2 = done2->next, ++i)
-        if (!done[i])
-            ProgressItem("Patching", i + 1, cix.count, done2->name, "FAIL");
+        if (!done[i] && !failed[i])
+        {
+            ProgressBegin(done2->name);
+            ProgressEnd("Failed");
+        }
     ProgressSummary("Patching", produced, cix.count);
 
     ProgressStage("Verification", cix.count);
@@ -301,23 +366,26 @@ int CixApplyCab(const char *cabPath, const char *outDir)
         unsigned char *out = NULL;
         unsigned long outLen = 0;
         const char *status;
+
+        ProgressBegin(f2->name);
         JoinPath(target, sizeof(target), outDir, f2->name);
         if (ReadWhole(target, &out, &outLen) != 0)
-            status = "FAIL";
+            status = "Failed";
         else if (!f2->hashLen)
-            status = "SKIP";
+            status = "OK";
         else if (CixVerifyTargetHash(f2, out, outLen))
             status = "OK";
         else
-            status = "FAIL";
+            status = "Failed";
         free(out);
-        if (strcmp(status, "FAIL") != 0)
+        if (strcmp(status, "Failed") != 0)
             ++verified;
-        ProgressItem("Verification", i + 1, cix.count, f2->name, status);
+        ProgressEnd(status);
     }
     ProgressSummary("Verification", verified, cix.count);
 
     free(done);
+    free(failed);
     CixFree(&cix);
     return produced;
 }

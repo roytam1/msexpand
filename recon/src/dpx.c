@@ -40,7 +40,7 @@ int ProcessDpxNotification(const char *source, const char *name, int action)
     if (action == 1)
         PrintMsg(MSG_EXPANDING, source, name);
     else if (action == 255)
-        PrintMsg(MSG_ADDING_QUEUE, name);
+        PrintMsg(MSG_EXPANDING_FILE, name);
     else
     {
         g_bCopiedFlag = 1;

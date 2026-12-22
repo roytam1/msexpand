@@ -104,8 +104,8 @@ static const MSGENTRY g_Messages[] = {
       "\nExpanding Files ....\n" },
     { MSG_DPX_COMPLETE,
       "\nExpanding Files Complete ..." },
-    { MSG_ADDING_QUEUE,
-      "Adding %s to Extraction Queue\n" },
+    { MSG_EXPANDING_FILE,
+      "Expanding %s ...\n" },
     { MSG_PROGRESS,
       "Progress: %I64u out of %I64u files" },
     { MSG_ERROR_DESC,
@@ -144,6 +144,20 @@ int PrintMsg(int id, ...)
     n = PrintMsgV(id, ap);
     va_end(ap);
     return n;
+}
+
+/* Print an item name without a newline while its work runs.  The matching
+ * ProgressEnd call prints the result and ends the line. */
+void ProgressBegin(const char *name)
+{
+    printf("%s ... ", name ? name : "");
+    fflush(stdout);
+}
+
+void ProgressEnd(const char *status)
+{
+    printf("%s\n", status ? status : "");
+    fflush(stdout);
 }
 
 /* One line per item, so redirected logs stay readable.  `status` is a

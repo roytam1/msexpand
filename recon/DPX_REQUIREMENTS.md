@@ -2756,3 +2756,13 @@ Phase D is the genuine open-ended piece.
       KB5022513 161/161, KB5022508 141/141, KB5012142 220/220, KB5020868
       158/158, KB5064399 480/480, SSU 228/228, KB5131083 209/209 and
       KB2959977 513/513.  Existing unit tests and `test_legacy.bat` pass.
+
+      **Live progress output (part 108).**  `MSG_ADDING_QUEUE` is replaced by
+      `MSG_EXPANDING_FILE`: target enumeration prints `Expanding <target> ...`
+      instead of queue wording.  CIX patching and verification use
+      `ProgressBegin`/`ProgressEnd`: the target name (and ` ... `) is printed
+      without a newline before the work, then `OK` or `Failed` with a newline
+      immediately after.  Patching skips targets whose basis is not ready
+      without printing a line and marks a failed target once; unresolved
+      targets are reported once as `Failed`.  Verification maps a target with
+      no stored hash to `OK`.  All package baselines and unit tests pass.
